@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '@/api/client'
 import type { Address, AddressPayload } from '@/api/types'
@@ -42,6 +42,18 @@ const formError = ref('')
 /** 二次确认：记录待删除地址 id，在该卡片内展开确认条，不用浏览器弹窗。 */
 const confirmingId = ref<string | null>(null)
 const workingId = ref<string | null>(null)
+
+
+// ---- 地址表单字段级错误（第十轮，与后台/账号资料同口径）----
+type FieldErrors = Record<string, string>
+const fieldErrors = reactive<FieldErrors>({})
+const ADDRESS_FOCUS: Record<string, string> = {
+  receiver: 'addr-receiver', phone: 'addr-phone', province: 'addr-province', city: 'addr-city',
+  district: 'addr-district', label: 'addr-label', detail: 'addr-detail',
+}
+function clearFieldErrors() { for (const k of Object.keys(fieldErrors)) delete fieldErrors[k] }
+function clearFieldError(field: string) { delete fieldErrors[field]; formError.value = '' }
+function focusField(id: string) { void nextTick(() => document.getElementById(id)?.focus()) }
 
 function emptyForm(): FormState {
   return { receiver: '', phone: '', province: '', city: '', district: '', detail: '', label: '', isDefault: false }
@@ -130,6 +142,7 @@ function openCreate() {
   editingId.value = null
   form.value = emptyForm()
   formError.value = ''
+  clearFieldErrors()
   confirmingId.value = null
   showForm.value = true
 }
@@ -148,6 +161,7 @@ function openEdit(a: Address) {
     isDefault: a.isDefault,
   }
   formError.value = ''
+  clearFieldErrors()
   confirmingId.value = null
   showForm.value = true
 }
@@ -156,24 +170,27 @@ function closeForm() {
   if (saving.value) return
   showForm.value = false
   formError.value = ''
+  clearFieldErrors()
 }
 
-/** 与后端同口径的人话前端校验（后端仍是准绳）。 */
-function validate(): string | null {
+/** 与后端同口径的人话前端校验（后端仍是准绳）：一次收集全部字段错误贴各自字段，不只报第一条。 */
+function validate(): FieldErrors {
   const f = form.value
-  if (!f.receiver.trim()) return '请填写收货人'
-  if (f.receiver.trim().length > 50) return '收货人不能超过 50 个字'
-  if (!/^[0-9+\- ]{5,20}$/.test(f.phone.trim())) return '联系电话只能是 5-20 位数字、+、- 或空格，请重新输入'
-  if (!f.province.trim()) return '请填写省份'
-  if (f.province.trim().length > 50) return '省份不能超过 50 个字'
-  if (!f.city.trim()) return '请填写城市'
-  if (f.city.trim().length > 50) return '城市不能超过 50 个字'
-  if (!f.district.trim()) return '请填写区/县'
-  if (f.district.trim().length > 50) return '区/县不能超过 50 个字'
-  if (!f.detail.trim()) return '请填写详细地址'
-  if (f.detail.trim().length > 200) return '详细地址不能超过 200 个字'
-  if (f.label.trim().length > 20) return '标签不能超过 20 个字'
-  return null
+  const next: FieldErrors = {}
+  if (!f.receiver.trim()) next.receiver = '请填写收货人'
+  else if (f.receiver.trim().length > 50) next.receiver = '收货人不能超过 50 个字'
+  if (!f.phone.trim()) next.phone = '请填写联系电话'
+  else if (!/^[0-9+\- ]{5,20}$/.test(f.phone.trim())) next.phone = '联系电话只能是 5-20 位数字、+、- 或空格，请重新输入'
+  if (!f.province.trim()) next.province = '请填写省份'
+  else if (f.province.trim().length > 50) next.province = '省份不能超过 50 个字'
+  if (!f.city.trim()) next.city = '请填写城市'
+  else if (f.city.trim().length > 50) next.city = '城市不能超过 50 个字'
+  if (!f.district.trim()) next.district = '请填写区/县'
+  else if (f.district.trim().length > 50) next.district = '区/县不能超过 50 个字'
+  if (f.label.trim().length > 20) next.label = '标签不能超过 20 个字'
+  if (!f.detail.trim()) next.detail = '请填写详细地址'
+  else if (f.detail.trim().length > 200) next.detail = '详细地址不能超过 200 个字'
+  return next
 }
 
 function payload(): AddressPayload {
@@ -192,9 +209,13 @@ function payload(): AddressPayload {
 
 async function save() {
   if (saving.value || workingId.value) return
-  const error = validate()
-  if (error) {
-    formError.value = error
+  const next = validate()
+  clearFieldErrors()
+  Object.assign(fieldErrors, next)
+  const first = Object.keys(next)[0]
+  if (first) {
+    formError.value = ''
+    focusField(ADDRESS_FOCUS[first])
     return
   }
   saving.value = true
@@ -206,10 +227,25 @@ async function save() {
     // saving 仍为 true，closeForm 守卫会拦下成功关闭，这里直接收起
     showForm.value = false
     formError.value = ''
+    clearFieldErrors()
     await load()
   } catch (e) {
-    formError.value = e instanceof Error ? e.message : '保存失败，请稍后重试'
-    toast.show(formError.value, 'error')
+    // 服务端字段错误按文案归属贴字段；无法归属（如超 10 条上限）才落表单级+toast，不双报
+    const msg = e instanceof Error ? e.message : ''
+    const rules: [string, string][] = [
+      ['收货人', 'receiver'], ['联系电话', 'phone'], ['省份', 'province'], ['城市', 'city'],
+      ['区/县', 'district'], ['详细地址', 'detail'], ['标签', 'label'],
+    ]
+    const hit = rules.find(([keyword]) => msg.includes(keyword))
+    if (hit) {
+      clearFieldErrors()
+      fieldErrors[hit[1]] = msg
+      formError.value = ''
+      focusField(ADDRESS_FOCUS[hit[1]])
+    } else {
+      formError.value = msg || '保存失败，请稍后重试'
+      toast.show(formError.value, 'error')
+    }
   } finally {
     saving.value = false
   }
@@ -275,7 +311,7 @@ watch(() => auth.token, (token) => {
     </p>
 
     <!-- 新增 / 编辑表单 -->
-    <form v-if="showForm" class="card-surface p-6 sm:p-8 mb-8 space-y-5" aria-labelledby="address-form-heading" :aria-busy="saving" @submit.prevent="save">
+    <form v-if="showForm" novalidate class="card-surface p-6 sm:p-8 mb-8 space-y-5" aria-labelledby="address-form-heading" :aria-busy="saving" @submit.prevent="save">
       <div>
         <h2 id="address-form-heading" class="font-display text-xl font-semibold">{{ editingId ? '编辑收货地址' : '新增收货地址' }}</h2>
         <p class="text-xs text-muted mt-1">只修改本人地址，服务端以登录会话为准；带 * 为必填。</p>
@@ -285,31 +321,38 @@ watch(() => auth.token, (token) => {
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-5">
         <div>
           <label class="label-text" for="addr-receiver">收货人 *</label>
-          <input id="addr-receiver" name="receiver" v-model="form.receiver" maxlength="50" autocomplete="name" aria-required="true" enterkeyhint="next" class="input-field" placeholder="例如 张三" />
+          <input id="addr-receiver" name="receiver" v-model="form.receiver" maxlength="50" autocomplete="name" aria-required="true" enterkeyhint="next" :aria-invalid="fieldErrors.receiver ? 'true' : undefined" :aria-describedby="fieldErrors.receiver ? 'addr-receiver-error' : undefined" @input="clearFieldError('receiver')" class="input-field" placeholder="例如 张三" />
+          <p v-if="fieldErrors.receiver" id="addr-receiver-error" class="field-error" role="alert">{{ fieldErrors.receiver }}</p>
         </div>
         <div>
           <label class="label-text" for="addr-phone">联系电话 *</label>
-          <input id="addr-phone" name="phone" v-model="form.phone" type="tel" inputmode="tel" autocomplete="tel" maxlength="20" aria-required="true" enterkeyhint="next" class="input-field tabular-nums" placeholder="数字、+、- 或空格，5-20 位" />
+          <input id="addr-phone" name="phone" v-model="form.phone" type="tel" inputmode="tel" autocomplete="tel" maxlength="20" aria-required="true" enterkeyhint="next" :aria-invalid="fieldErrors.phone ? 'true' : undefined" :aria-describedby="fieldErrors.phone ? 'addr-phone-error' : undefined" @input="clearFieldError('phone')" class="input-field tabular-nums" placeholder="数字、+、- 或空格，5-20 位" />
+          <p v-if="fieldErrors.phone" id="addr-phone-error" class="field-error" role="alert">{{ fieldErrors.phone }}</p>
         </div>
         <div>
           <label class="label-text" for="addr-province">省份 *</label>
-          <input id="addr-province" name="province" v-model="form.province" maxlength="50" autocomplete="address-level1" aria-required="true" enterkeyhint="next" class="input-field" placeholder="例如 北京市" />
+          <input id="addr-province" name="province" v-model="form.province" maxlength="50" autocomplete="address-level1" aria-required="true" enterkeyhint="next" :aria-invalid="fieldErrors.province ? 'true' : undefined" :aria-describedby="fieldErrors.province ? 'addr-province-error' : undefined" @input="clearFieldError('province')" class="input-field" placeholder="例如 北京市" />
+          <p v-if="fieldErrors.province" id="addr-province-error" class="field-error" role="alert">{{ fieldErrors.province }}</p>
         </div>
         <div>
           <label class="label-text" for="addr-city">城市 *</label>
-          <input id="addr-city" name="city" v-model="form.city" maxlength="50" autocomplete="address-level2" aria-required="true" enterkeyhint="next" class="input-field" placeholder="例如 北京市" />
+          <input id="addr-city" name="city" v-model="form.city" maxlength="50" autocomplete="address-level2" aria-required="true" enterkeyhint="next" :aria-invalid="fieldErrors.city ? 'true' : undefined" :aria-describedby="fieldErrors.city ? 'addr-city-error' : undefined" @input="clearFieldError('city')" class="input-field" placeholder="例如 北京市" />
+          <p v-if="fieldErrors.city" id="addr-city-error" class="field-error" role="alert">{{ fieldErrors.city }}</p>
         </div>
         <div>
           <label class="label-text" for="addr-district">区/县 *</label>
-          <input id="addr-district" name="district" v-model="form.district" maxlength="50" autocomplete="address-level3" aria-required="true" enterkeyhint="next" class="input-field" placeholder="例如 海淀区" />
+          <input id="addr-district" name="district" v-model="form.district" maxlength="50" autocomplete="address-level3" aria-required="true" enterkeyhint="next" :aria-invalid="fieldErrors.district ? 'true' : undefined" :aria-describedby="fieldErrors.district ? 'addr-district-error' : undefined" @input="clearFieldError('district')" class="input-field" placeholder="例如 海淀区" />
+          <p v-if="fieldErrors.district" id="addr-district-error" class="field-error" role="alert">{{ fieldErrors.district }}</p>
         </div>
         <div>
           <label class="label-text" for="addr-label">标签（可空，{{ form.label.length }}/20）</label>
-          <input id="addr-label" name="label" v-model="form.label" maxlength="20" autocomplete="off" enterkeyhint="next" class="input-field" placeholder="例如 家 / 学校" />
+          <input id="addr-label" name="label" v-model="form.label" maxlength="20" autocomplete="off" enterkeyhint="next" :aria-invalid="fieldErrors.label ? 'true' : undefined" :aria-describedby="fieldErrors.label ? 'addr-label-error' : undefined" @input="clearFieldError('label')" class="input-field" placeholder="例如 家 / 学校" />
+          <p v-if="fieldErrors.label" id="addr-label-error" class="field-error" role="alert">{{ fieldErrors.label }}</p>
         </div>
         <div class="sm:col-span-2">
           <label class="label-text" for="addr-detail">详细地址 *（{{ form.detail.length }}/200）</label>
-          <input id="addr-detail" name="detail" v-model="form.detail" maxlength="200" autocomplete="street-address" aria-required="true" enterkeyhint="done" class="input-field" placeholder="街道、门牌号、楼栋等" />
+          <input id="addr-detail" name="detail" v-model="form.detail" maxlength="200" autocomplete="street-address" aria-required="true" enterkeyhint="done" :aria-invalid="fieldErrors.detail ? 'true' : undefined" :aria-describedby="fieldErrors.detail ? 'addr-detail-error' : undefined" @input="clearFieldError('detail')" class="input-field" placeholder="街道、门牌号、楼栋等" />
+          <p v-if="fieldErrors.detail" id="addr-detail-error" class="field-error" role="alert">{{ fieldErrors.detail }}</p>
         </div>
       </div>
 

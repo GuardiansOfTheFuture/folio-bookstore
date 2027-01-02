@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, formatDateTime, parseBookstoreDate } from '@/api/client'
 import type { MyReview, ProfilePayload, StockAlertSubscription, User } from '@/api/types'
@@ -27,6 +27,32 @@ const passwordForm = ref({ currentPassword: '', newPassword: '', confirmPassword
 const passwordError = ref('')
 const passwordSuccess = ref('')
 const changingPassword = ref(false)
+
+
+// ---- 个人中心表单字段级错误（第十轮，与后台第十轮同口径）：校验与服务端字段错误贴字段下方胶囊，不只 toast ----
+type FieldErrors = Record<string, string>
+const profileErrors = reactive<FieldErrors>({})
+const passwordErrors = reactive<FieldErrors>({})
+function clearFieldErrors(errors: FieldErrors) { for (const k of Object.keys(errors)) delete errors[k] }
+function clearFieldError(errors: FieldErrors, field: string) { delete errors[field] }
+function focusField(id: string) { void nextTick(() => document.getElementById(id)?.focus()) }
+function applyFieldErrors(errors: FieldErrors, next: FieldErrors, focusIds: Record<string, string>): boolean {
+  clearFieldErrors(errors); Object.assign(errors, next)
+  const first = Object.keys(next)[0]
+  if (!first) return true
+  if (focusIds[first]) focusField(focusIds[first])
+  return false
+}
+/** 服务端错误按文案关键词归属字段（顺序即优先级）；无法归属返回 false 由调用方落表单级+toast，不双报。 */
+function applyServerFieldError(errors: FieldErrors, e: unknown, rules: [string, string, string][]): boolean {
+  const msg = e instanceof Error ? e.message : ''
+  for (const [keyword, field, focusId] of rules) {
+    if (msg.includes(keyword)) { clearFieldErrors(errors); errors[field] = msg; focusField(focusId); return true }
+  }
+  return false
+}
+const PROFILE_FOCUS = { phone: 'account-phone', cellphone: 'account-cellphone', email: 'account-email', address: 'account-address' }
+const PASSWORD_FOCUS = { currentPassword: 'current-password', newPassword: 'new-password', confirmPassword: 'confirm-password' }
 
 const ALERTS_PAGE_SIZE = 12
 
@@ -299,9 +325,26 @@ async function saveProfile() {
   if (savingProfile.value) return
   profileError.value = ''
   profileSuccess.value = ''
+  // 前端统一校验（与后端 @NotBlank/@Size/@Email 同口径）：全空格此前能过浏览器 required、被后端拒后只剩 toast
+  const next: FieldErrors = {}
+  if (!profile.value.phone.trim()) next.phone = '请输入联系电话'
+  else if (profile.value.phone.trim().length > 40) next.phone = '联系电话不能超过 40 个字'
+  if (!profile.value.cellphone.trim()) next.cellphone = '请输入手机号'
+  else if (profile.value.cellphone.trim().length > 40) next.cellphone = '手机号不能超过 40 个字'
+  if (!profile.value.email.trim()) next.email = '请输入邮箱'
+  else if (!/^[^\s@]+@[^\s@]+$/.test(profile.value.email.trim())) next.email = '邮箱格式不正确，请检查后重试'
+  else if (profile.value.email.trim().length > 40) next.email = '邮箱不能超过 40 个字'
+  if (!profile.value.address.trim()) next.address = '请输入收货地址'
+  else if (profile.value.address.trim().length > 255) next.address = '收货地址不能超过 255 个字'
+  if (!applyFieldErrors(profileErrors, next, PROFILE_FOCUS)) return
   savingProfile.value = true
   try {
-    const updated = await api.updateProfile({ ...profile.value })
+    const updated = await api.updateProfile({
+      phone: profile.value.phone.trim(),
+      cellphone: profile.value.cellphone.trim(),
+      email: profile.value.email.trim(),
+      address: profile.value.address.trim(),
+    })
     username.value = updated.username
     profile.value = {
       phone: updated.phone,
@@ -310,11 +353,20 @@ async function saveProfile() {
       address: updated.address,
     }
     auth.setUser(updated)
+    clearFieldErrors(profileErrors)
     profileSuccess.value = '资料已保存，下次下单会使用新的收货信息。'
     toast.show('资料已保存')
   } catch (e) {
-    profileError.value = e instanceof Error ? e.message : '资料保存失败，请稍后重试'
-    toast.show(profileError.value, 'error')
+    // 服务端字段错误贴回对应字段（如邮箱格式），无法归属才落表单级+toast
+    if (!applyServerFieldError(profileErrors, e, [
+      ['联系电话', 'phone', PROFILE_FOCUS.phone],
+      ['手机号', 'cellphone', PROFILE_FOCUS.cellphone],
+      ['邮箱', 'email', PROFILE_FOCUS.email],
+      ['收货地址', 'address', PROFILE_FOCUS.address],
+    ])) {
+      profileError.value = e instanceof Error ? e.message : '资料保存失败，请稍后重试'
+      toast.show(profileError.value, 'error')
+    }
   } finally {
     savingProfile.value = false
   }
@@ -324,14 +376,14 @@ async function changePassword() {
   if (changingPassword.value) return
   passwordError.value = ''
   passwordSuccess.value = ''
-  if (passwordForm.value.newPassword !== passwordForm.value.confirmPassword) {
-    passwordError.value = '两次输入的新密码不一致，请重新输入'
-    return
-  }
-  if (passwordForm.value.newPassword.length < 6 || passwordForm.value.newPassword.length > 100) {
-    passwordError.value = '新密码长度需为 6-100 个字符'
-    return
-  }
+  // 字段级校验：全空格当前/新密码此前能过 required 被后端 @NotBlank 拒、只剩表单级错误
+  const next: FieldErrors = {}
+  if (!passwordForm.value.currentPassword.trim()) next.currentPassword = '请输入当前密码'
+  if (!passwordForm.value.newPassword.trim()) next.newPassword = '请输入新密码'
+  else if (passwordForm.value.newPassword.length < 6 || passwordForm.value.newPassword.length > 100) next.newPassword = '新密码长度需为 6-100 个字符'
+  if (!passwordForm.value.confirmPassword.trim()) next.confirmPassword = '请再次输入新密码'
+  else if (passwordForm.value.newPassword !== passwordForm.value.confirmPassword) next.confirmPassword = '两次输入的新密码不一致，请重新输入'
+  if (!applyFieldErrors(passwordErrors, next, PASSWORD_FOCUS)) return
   changingPassword.value = true
   try {
     await api.changePassword({
@@ -339,11 +391,19 @@ async function changePassword() {
       newPassword: passwordForm.value.newPassword,
     })
     passwordForm.value = { currentPassword: '', newPassword: '', confirmPassword: '' }
+    clearFieldErrors(passwordErrors)
     passwordSuccess.value = '密码修改成功，其他设备的登录已失效，当前设备保持登录。'
     toast.show('密码修改成功')
   } catch (e) {
-    passwordError.value = e instanceof Error ? e.message : '密码修改失败，请稍后重试'
-    toast.show(passwordError.value, 'error')
+    // 「新密码不能和当前密码相同」须先于「当前密码」判，防误贴当前密码字段
+    if (!applyServerFieldError(passwordErrors, e, [
+      ['新密码不能和当前密码相同', 'newPassword', PASSWORD_FOCUS.newPassword],
+      ['当前密码', 'currentPassword', PASSWORD_FOCUS.currentPassword],
+      ['新密码', 'newPassword', PASSWORD_FOCUS.newPassword],
+    ])) {
+      passwordError.value = e instanceof Error ? e.message : '密码修改失败，请稍后重试'
+      toast.show(passwordError.value, 'error')
+    }
   } finally {
     changingPassword.value = false
   }
@@ -412,7 +472,7 @@ watch(
 
     <div v-if="!loading" class="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
       <!-- 本人资料 -->
-      <form class="card-surface p-6 sm:p-8 space-y-5" aria-labelledby="account-profile-heading" :aria-busy="savingProfile" @submit.prevent="saveProfile">
+      <form novalidate class="card-surface p-6 sm:p-8 space-y-5" aria-labelledby="account-profile-heading" :aria-busy="savingProfile" @submit.prevent="saveProfile">
         <div>
           <h2 id="account-profile-heading" class="font-display text-xl font-semibold">账号资料</h2>
           <p class="text-xs text-muted mt-1">仅可修改本人信息，服务端以登录会话为准。</p>
@@ -428,19 +488,23 @@ watch(
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-5">
           <div>
             <label class="label-text" for="account-phone">联系电话 *</label>
-            <input id="account-phone" name="phone" v-model="profile.phone" type="tel" inputmode="tel" autocomplete="tel" required aria-required="true" maxlength="40" enterkeyhint="next" class="input-field tabular-nums" placeholder="例如 010-00000000" />
+            <input id="account-phone" name="phone" v-model="profile.phone" type="tel" inputmode="tel" autocomplete="tel" required aria-required="true" maxlength="40" enterkeyhint="next" :aria-invalid="profileErrors.phone ? 'true' : undefined" :aria-describedby="profileErrors.phone ? 'account-phone-error' : undefined" @input="clearFieldError(profileErrors, 'phone'); profileError = ''" class="input-field tabular-nums" placeholder="例如 010-00000000" />
+            <p v-if="profileErrors.phone" id="account-phone-error" class="field-error" role="alert">{{ profileErrors.phone }}</p>
           </div>
           <div>
             <label class="label-text" for="account-cellphone">手机号 *</label>
-            <input id="account-cellphone" name="cellphone" v-model="profile.cellphone" type="tel" inputmode="tel" autocomplete="tel" required aria-required="true" maxlength="40" enterkeyhint="next" class="input-field tabular-nums" placeholder="请输入手机号" />
+            <input id="account-cellphone" name="cellphone" v-model="profile.cellphone" type="tel" inputmode="tel" autocomplete="tel" required aria-required="true" maxlength="40" enterkeyhint="next" :aria-invalid="profileErrors.cellphone ? 'true' : undefined" :aria-describedby="profileErrors.cellphone ? 'account-cellphone-error' : undefined" @input="clearFieldError(profileErrors, 'cellphone'); profileError = ''" class="input-field tabular-nums" placeholder="请输入手机号" />
+            <p v-if="profileErrors.cellphone" id="account-cellphone-error" class="field-error" role="alert">{{ profileErrors.cellphone }}</p>
           </div>
           <div class="sm:col-span-2">
             <label class="label-text" for="account-email">邮箱 *</label>
-            <input id="account-email" name="email" v-model="profile.email" type="email" inputmode="email" autocomplete="email" required aria-required="true" maxlength="40" enterkeyhint="next" class="input-field" placeholder="name@example.com" />
+            <input id="account-email" name="email" v-model="profile.email" type="email" inputmode="email" autocomplete="email" required aria-required="true" maxlength="40" enterkeyhint="next" :aria-invalid="profileErrors.email ? 'true' : undefined" :aria-describedby="profileErrors.email ? 'account-email-error' : undefined" @input="clearFieldError(profileErrors, 'email'); profileError = ''" class="input-field" placeholder="name@example.com" />
+            <p v-if="profileErrors.email" id="account-email-error" class="field-error" role="alert">{{ profileErrors.email }}</p>
           </div>
           <div class="sm:col-span-2">
             <label class="label-text" for="account-address">收货地址 *（{{ profile.address.length }}/255）</label>
-            <input id="account-address" name="address" v-model="profile.address" autocomplete="street-address" required aria-required="true" maxlength="255" enterkeyhint="done" class="input-field" placeholder="请输入收货地址" />
+            <input id="account-address" name="address" v-model="profile.address" autocomplete="street-address" required aria-required="true" maxlength="255" enterkeyhint="done" :aria-invalid="profileErrors.address ? 'true' : undefined" :aria-describedby="profileErrors.address ? 'account-address-error' : undefined" @input="clearFieldError(profileErrors, 'address'); profileError = ''" class="input-field" placeholder="请输入收货地址" />
+            <p v-if="profileErrors.address" id="account-address-error" class="field-error" role="alert">{{ profileErrors.address }}</p>
           </div>
         </div>
 
@@ -454,7 +518,7 @@ watch(
       </form>
 
       <!-- 修改密码 -->
-      <form class="card-surface p-6 sm:p-8 space-y-5" aria-labelledby="account-password-heading" :aria-busy="changingPassword" @submit.prevent="changePassword">
+      <form novalidate class="card-surface p-6 sm:p-8 space-y-5" aria-labelledby="account-password-heading" :aria-busy="changingPassword" @submit.prevent="changePassword">
         <div>
           <h2 id="account-password-heading" class="font-display text-xl font-semibold">修改密码</h2>
           <p class="text-xs text-muted mt-1">需要先验证当前密码，新密码至少 6 个字符。</p>
@@ -463,16 +527,19 @@ watch(
         <fieldset class="space-y-5 min-w-0" :disabled="changingPassword">
         <div>
           <label class="label-text" for="current-password">当前密码 *</label>
-          <input id="current-password" name="currentPassword" v-model="passwordForm.currentPassword" type="password" required aria-required="true" maxlength="100" enterkeyhint="next" class="input-field" placeholder="请输入当前密码" autocomplete="current-password" />
+          <input id="current-password" name="currentPassword" v-model="passwordForm.currentPassword" type="password" required aria-required="true" maxlength="100" enterkeyhint="next" :aria-invalid="passwordErrors.currentPassword ? 'true' : undefined" :aria-describedby="passwordErrors.currentPassword ? 'current-password-error' : undefined" @input="clearFieldError(passwordErrors, 'currentPassword'); passwordError = ''" class="input-field" placeholder="请输入当前密码" autocomplete="current-password" />
+            <p v-if="passwordErrors.currentPassword" id="current-password-error" class="field-error" role="alert">{{ passwordErrors.currentPassword }}</p>
         </div>
         <div>
           <label class="label-text" for="new-password">新密码 *</label>
-          <input id="new-password" name="newPassword" v-model="passwordForm.newPassword" type="password" required aria-required="true" minlength="6" maxlength="100" enterkeyhint="next" aria-describedby="new-password-hint" class="input-field" placeholder="6-100 个字符" autocomplete="new-password" />
+          <input id="new-password" name="newPassword" v-model="passwordForm.newPassword" type="password" required aria-required="true" minlength="6" maxlength="100" enterkeyhint="next" :aria-invalid="passwordErrors.newPassword ? 'true' : undefined" :aria-describedby="passwordErrors.newPassword ? 'new-password-hint new-password-error' : 'new-password-hint'" @input="clearFieldError(passwordErrors, 'newPassword'); passwordError = ''" class="input-field" placeholder="6-100 个字符" autocomplete="new-password" />
+          <p v-if="passwordErrors.newPassword" id="new-password-error" class="field-error" role="alert">{{ passwordErrors.newPassword }}</p>
           <p id="new-password-hint" class="text-xs text-muted mt-1.5">新密码至少 6 个字符，最多 100 个。</p>
         </div>
         <div>
           <label class="label-text" for="confirm-password">确认新密码 *</label>
-          <input id="confirm-password" name="confirmPassword" v-model="passwordForm.confirmPassword" type="password" required aria-required="true" minlength="6" maxlength="100" enterkeyhint="done" class="input-field" placeholder="再输入一次新密码" autocomplete="new-password" />
+          <input id="confirm-password" name="confirmPassword" v-model="passwordForm.confirmPassword" type="password" required aria-required="true" minlength="6" maxlength="100" enterkeyhint="done" :aria-invalid="passwordErrors.confirmPassword ? 'true' : undefined" :aria-describedby="passwordErrors.confirmPassword ? 'confirm-password-error' : undefined" @input="clearFieldError(passwordErrors, 'confirmPassword'); passwordError = ''" class="input-field" placeholder="再输入一次新密码" autocomplete="new-password" />
+            <p v-if="passwordErrors.confirmPassword" id="confirm-password-error" class="field-error" role="alert">{{ passwordErrors.confirmPassword }}</p>
         </div>
 
         <p v-if="passwordSuccess" id="account-password-success" role="status" class="rounded-md bg-accent-soft text-accent-muted px-4 py-2.5 text-xs leading-relaxed break-words">{{ passwordSuccess }}</p>
