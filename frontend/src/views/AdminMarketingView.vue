@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { api, formatDateTime, formatPrice, parseBookstoreDate } from '@/api/client'
 import type { Book, CouponView, SeckillActivityView } from '@/api/types'
 import { useToastStore } from '@/stores/toast'
@@ -19,6 +19,44 @@ let loadSeq = 0
 const seckillSaving = ref(false)
 const couponSaving = ref(false)
 const closingId = ref<string | null>(null)
+
+
+// ---- 营销表单字段级错误（第十一轮）：与后台四表单同口径，校验贴字段胶囊不只弹 toast ----
+type FieldErrors = Record<string, string>
+const seckillErrors = reactive<FieldErrors>({})
+const couponErrors = reactive<FieldErrors>({})
+
+function clearFieldErrors(errors: FieldErrors) {
+  for (const k of Object.keys(errors)) delete errors[k]
+}
+function clearFieldError(errors: FieldErrors, field: string) {
+  delete errors[field]
+}
+function focusField(id: string) {
+  void nextTick(() => document.getElementById(id)?.focus())
+}
+/** 把本轮校验结果写入 errors 并聚焦第一个错误字段；无错误返回 true。 */
+function applyFieldErrors(errors: FieldErrors, next: FieldErrors, focusIds: Record<string, string>): boolean {
+  clearFieldErrors(errors)
+  Object.assign(errors, next)
+  const first = Object.keys(next)[0]
+  if (!first) return true
+  if (focusIds[first]) focusField(focusIds[first])
+  return false
+}
+/** 服务端错误按文案关键词归属字段贴胶囊；无法归属返回 false 由调用方 toast，不双报。 */
+function applyServerFieldError(errors: FieldErrors, e: unknown, rules: [string, string, string][]): boolean {
+  const msg = e instanceof Error ? e.message : ''
+  for (const [keyword, field, focusId] of rules) {
+    if (msg.includes(keyword)) {
+      clearFieldErrors(errors)
+      errors[field] = msg
+      focusField(focusId)
+      return true
+    }
+  }
+  return false
+}
 
 function toLocalInput(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -76,6 +114,8 @@ function resetSeckillPriceHint() {
 
 function onTypeChange() {
   couponForm.value = couponForm.type === 'PERCENT' ? '8.5' : '10'
+  // 类型切换后面值口径变化，旧面值错误不残留误导
+  clearFieldError(couponErrors, 'value')
 }
 
 async function loadAll() {
@@ -119,15 +159,24 @@ async function createSeckill() {
   const price = Number(seckillForm.seckillPrice)
   const stock = Number(seckillForm.totalStock)
   const limit = Number(seckillForm.perUserLimit)
-  if (!seckillForm.bookId) return toast.show('请选择秒杀图书', 'error')
-  if (seckillForm.title.trim().length < 2) return toast.show('请填写活动标题（至少 2 个字）', 'error')
-  if (!Number.isFinite(price) || price <= 0) return toast.show('请填写正确的秒杀价', 'error')
-  if (!Number.isInteger(stock) || stock < 1) return toast.show('秒杀库存至少为 1 本', 'error')
-  if (!Number.isInteger(limit) || limit < 1 || limit > stock) return toast.show('每人限购需为 1 到总库存之间的整数', 'error')
-  if (!seckillForm.startsAt || !seckillForm.endsAt) return toast.show('请选择开始和结束时间', 'error')
-  if (new Date(seckillForm.endsAt).getTime() <= new Date(seckillForm.startsAt).getTime()) {
-    return toast.show('结束时间必须晚于开始时间', 'error')
+  const next: FieldErrors = {}
+  if (!seckillForm.bookId) next.bookId = '请选择秒杀图书'
+  if (seckillForm.title.trim().length < 2) next.title = '请填写活动标题（至少 2 个字）'
+  if (!Number.isFinite(price) || price <= 0) next.seckillPrice = '请填写正确的秒杀价'
+  if (!Number.isInteger(stock) || stock < 1) next.totalStock = '秒杀库存至少为 1 本'
+  if (!Number.isInteger(limit) || limit < 1 || (Number.isInteger(stock) && stock >= 1 && limit > stock)) {
+    next.perUserLimit = '每人限购需为 1 到总库存之间的整数'
   }
+  if (!seckillForm.startsAt) next.startsAt = '请选择开始时间'
+  if (!seckillForm.endsAt) next.endsAt = '请选择结束时间'
+  if (seckillForm.startsAt && seckillForm.endsAt
+    && new Date(seckillForm.endsAt).getTime() <= new Date(seckillForm.startsAt).getTime()) {
+    next.endsAt = '结束时间必须晚于开始时间'
+  }
+  if (!applyFieldErrors(seckillErrors, next, {
+    bookId: 'seckill-book', title: 'seckill-title', seckillPrice: 'seckill-price',
+    totalStock: 'seckill-stock', perUserLimit: 'seckill-limit', startsAt: 'seckill-start', endsAt: 'seckill-end',
+  })) return
   seckillSaving.value = true
   try {
     await api.createSeckillActivity({
@@ -140,6 +189,7 @@ async function createSeckill() {
       startsAt: seckillForm.startsAt,
       endsAt: seckillForm.endsAt,
     })
+    clearFieldErrors(seckillErrors)
     toast.show('秒杀活动已创建，库存已预占')
     seckillForm.title = ''
     seckillForm.description = ''
@@ -150,7 +200,12 @@ async function createSeckill() {
     resetSeckillPriceHint()
     await loadAll()
   } catch (e) {
-    toast.show(e instanceof Error ? e.message : '创建秒杀活动失败', 'error')
+    if (!applyServerFieldError(seckillErrors, e, [
+      ['秒杀价', 'seckillPrice', 'seckill-price'], ['限购', 'perUserLimit', 'seckill-limit'],
+      ['库存', 'totalStock', 'seckill-stock'], ['结束时间', 'endsAt', 'seckill-end'],
+      ['开始时间', 'startsAt', 'seckill-start'], ['标题', 'title', 'seckill-title'],
+      ['图书', 'bookId', 'seckill-book'],
+    ])) toast.show(e instanceof Error ? e.message : '创建秒杀活动失败', 'error')
   } finally {
     seckillSaving.value = false
   }
@@ -180,19 +235,28 @@ async function createCoupon() {
   const rawValue = Number(couponForm.value)
   const total = Number(couponForm.totalCount)
   const limit = Number(couponForm.perUserLimit)
-  if (couponForm.name.trim().length < 2) return toast.show('请填写优惠券名称（至少 2 个字）', 'error')
-  if (!Number.isFinite(threshold) || threshold < 0) return toast.show('请填写正确的使用门槛', 'error')
-  if (!Number.isFinite(rawValue) || rawValue <= 0) return toast.show('请填写正确的优惠面值', 'error')
-  if (couponForm.type === 'PERCENT' && rawValue >= 10) return toast.show('折扣需大于 0 且小于 10 折', 'error')
-  if (couponForm.type === 'FIXED' && threshold > 0 && rawValue >= threshold) {
-    return toast.show('满减金额应小于使用门槛', 'error')
+  const next: FieldErrors = {}
+  if (couponForm.name.trim().length < 2) next.name = '请填写优惠券名称（至少 2 个字）'
+  if (!Number.isFinite(threshold) || threshold < 0) next.thresholdAmount = '请填写正确的使用门槛'
+  if (!Number.isFinite(rawValue) || rawValue <= 0) next.value = '请填写正确的优惠面值'
+  else if (couponForm.type === 'PERCENT' && rawValue >= 10) next.value = '折扣需大于 0 且小于 10 折'
+  else if (couponForm.type === 'FIXED' && threshold > 0 && rawValue >= threshold) {
+    next.value = '满减金额应小于使用门槛'
   }
-  if (!Number.isInteger(total) || total < 1) return toast.show('发放总量至少为 1 张', 'error')
-  if (!Number.isInteger(limit) || limit < 1 || limit > total) return toast.show('每人限领需为 1 到发放总量之间的整数', 'error')
-  if (!couponForm.validFrom || !couponForm.validUntil) return toast.show('请选择生效和失效时间', 'error')
-  if (new Date(couponForm.validUntil).getTime() <= new Date(couponForm.validFrom).getTime()) {
-    return toast.show('失效时间必须晚于生效时间', 'error')
+  if (!Number.isInteger(total) || total < 1) next.totalCount = '发放总量至少为 1 张'
+  if (!Number.isInteger(limit) || limit < 1 || (Number.isInteger(total) && total >= 1 && limit > total)) {
+    next.perUserLimit = '每人限领需为 1 到发放总量之间的整数'
   }
+  if (!couponForm.validFrom) next.validFrom = '请选择生效时间'
+  if (!couponForm.validUntil) next.validUntil = '请选择失效时间'
+  if (couponForm.validFrom && couponForm.validUntil
+    && new Date(couponForm.validUntil).getTime() <= new Date(couponForm.validFrom).getTime()) {
+    next.validUntil = '失效时间必须晚于生效时间'
+  }
+  if (!applyFieldErrors(couponErrors, next, {
+    name: 'coupon-name', thresholdAmount: 'coupon-threshold', value: 'coupon-value',
+    totalCount: 'coupon-total', perUserLimit: 'coupon-limit', validFrom: 'coupon-from', validUntil: 'coupon-until',
+  })) return
   couponSaving.value = true
   try {
     await api.createCoupon({
@@ -206,12 +270,18 @@ async function createCoupon() {
       validFrom: couponForm.validFrom,
       validUntil: couponForm.validUntil,
     })
+    clearFieldErrors(couponErrors)
     toast.show('优惠券已创建并开始发放')
     couponForm.name = ''
     couponForm.description = ''
     await loadAll()
   } catch (e) {
-    toast.show(e instanceof Error ? e.message : '创建优惠券失败', 'error')
+    if (!applyServerFieldError(couponErrors, e, [
+      ['限领', 'perUserLimit', 'coupon-limit'], ['总量', 'totalCount', 'coupon-total'],
+      ['门槛', 'thresholdAmount', 'coupon-threshold'], ['面值', 'value', 'coupon-value'],
+      ['折扣', 'value', 'coupon-value'], ['失效时间', 'validUntil', 'coupon-until'],
+      ['生效时间', 'validFrom', 'coupon-from'], ['名称', 'name', 'coupon-name'],
+    ])) toast.show(e instanceof Error ? e.message : '创建优惠券失败', 'error')
   } finally {
     couponSaving.value = false
   }
@@ -267,7 +337,7 @@ onMounted(() => { void loadAll() })
 
     <!-- 秒杀活动 -->
     <div v-if="loadedOnce && tab === 'seckill'" class="mt-6 grid grid-cols-1 items-start gap-6 xl:grid-cols-[380px_minmax(0,1fr)]">
-      <form class="card-surface p-5 sm:p-6" :aria-busy="seckillSaving" @submit.prevent="createSeckill">
+      <form class="card-surface p-5 sm:p-6" novalidate :aria-busy="seckillSaving" @submit.prevent="createSeckill">
         <fieldset class="space-y-4 min-w-0" :disabled="seckillSaving">
         <div>
           <h2 class="font-display text-lg font-semibold">新建秒杀活动</h2>
@@ -275,16 +345,22 @@ onMounted(() => { void loadAll() })
         </div>
         <div>
           <label for="seckill-book" class="label-text">秒杀图书</label>
-          <select id="seckill-book" name="seckillBook" v-model="seckillForm.bookId" class="input-field !py-2.5 text-sm" @change="resetSeckillPriceHint">
+          <select id="seckill-book" name="seckillBook" v-model="seckillForm.bookId" class="input-field !py-2.5 text-sm"
+            :aria-invalid="seckillErrors.bookId ? 'true' : undefined" :aria-describedby="seckillErrors.bookId ? 'seckill-book-error' : undefined"
+            @change="clearFieldError(seckillErrors, 'bookId'); resetSeckillPriceHint()">
             <option value="" disabled>请选择图书</option>
             <option v-for="b in books" :key="b.id" :value="b.id" :disabled="b.stock !== null && b.stock <= 0">
               {{ b.name }} · 库存 {{ b.stock ?? '未知' }} · ¥{{ formatPrice(b.price) }}
             </option>
           </select>
+          <p v-if="seckillErrors.bookId" id="seckill-book-error" class="field-error" role="alert">{{ seckillErrors.bookId }}</p>
         </div>
         <div>
           <label for="seckill-title" class="label-text">活动标题</label>
-          <input id="seckill-title" name="seckillTitle" v-model="seckillForm.title" maxlength="80" class="input-field !py-2.5 text-sm" placeholder="如：年末好书限时秒杀" />
+          <input id="seckill-title" name="seckillTitle" v-model="seckillForm.title" maxlength="80" class="input-field !py-2.5 text-sm" placeholder="如：年末好书限时秒杀"
+            :aria-invalid="seckillErrors.title ? 'true' : undefined" :aria-describedby="seckillErrors.title ? 'seckill-title-error' : undefined"
+            @input="clearFieldError(seckillErrors, 'title')" />
+          <p v-if="seckillErrors.title" id="seckill-title-error" class="field-error" role="alert">{{ seckillErrors.title }}</p>
         </div>
         <div>
           <label for="seckill-desc" class="label-text">活动说明（选填）</label>
@@ -293,7 +369,10 @@ onMounted(() => { void loadAll() })
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label for="seckill-price" class="label-text">秒杀价（元）</label>
-            <input id="seckill-price" name="seckillPrice" v-model="seckillForm.seckillPrice" type="number" min="0.01" step="0.01" class="input-field !py-2.5 text-sm tabular-nums" placeholder="0.00" />
+            <input id="seckill-price" name="seckillPrice" v-model="seckillForm.seckillPrice" type="number" min="0.01" step="0.01" class="input-field !py-2.5 text-sm tabular-nums" placeholder="0.00"
+            :aria-invalid="seckillErrors.seckillPrice ? 'true' : undefined" :aria-describedby="seckillErrors.seckillPrice ? 'seckill-price-error' : undefined"
+            @input="clearFieldError(seckillErrors, 'seckillPrice')" />
+          <p v-if="seckillErrors.seckillPrice" id="seckill-price-error" class="field-error" role="alert">{{ seckillErrors.seckillPrice }}</p>
           </div>
           <div>
             <label for="seckill-original" class="label-text">原价</label>
@@ -303,11 +382,17 @@ onMounted(() => { void loadAll() })
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label for="seckill-stock" class="label-text">秒杀库存（本）</label>
-            <input id="seckill-stock" name="seckillStock" v-model="seckillForm.totalStock" type="number" min="1" step="1" class="input-field !py-2.5 text-sm tabular-nums" />
+            <input id="seckill-stock" name="seckillStock" v-model="seckillForm.totalStock" type="number" min="1" step="1" class="input-field !py-2.5 text-sm tabular-nums"
+            :aria-invalid="seckillErrors.totalStock ? 'true' : undefined" :aria-describedby="seckillErrors.totalStock ? 'seckill-stock-error' : undefined"
+            @input="clearFieldError(seckillErrors, 'totalStock')" />
+          <p v-if="seckillErrors.totalStock" id="seckill-stock-error" class="field-error" role="alert">{{ seckillErrors.totalStock }}</p>
           </div>
           <div>
             <label for="seckill-limit" class="label-text">每人限购（本）</label>
-            <input id="seckill-limit" name="seckillLimit" v-model="seckillForm.perUserLimit" type="number" min="1" step="1" class="input-field !py-2.5 text-sm tabular-nums" />
+            <input id="seckill-limit" name="seckillLimit" v-model="seckillForm.perUserLimit" type="number" min="1" step="1" class="input-field !py-2.5 text-sm tabular-nums"
+            :aria-invalid="seckillErrors.perUserLimit ? 'true' : undefined" :aria-describedby="seckillErrors.perUserLimit ? 'seckill-limit-error' : undefined"
+            @input="clearFieldError(seckillErrors, 'perUserLimit')" />
+          <p v-if="seckillErrors.perUserLimit" id="seckill-limit-error" class="field-error" role="alert">{{ seckillErrors.perUserLimit }}</p>
           </div>
         </div>
         <p v-if="selectedBook" class="text-xs leading-relaxed text-muted tabular-nums">
@@ -316,11 +401,17 @@ onMounted(() => { void loadAll() })
         <div class="grid grid-cols-1 gap-3">
           <div>
             <label for="seckill-start" class="label-text">开始时间</label>
-            <input id="seckill-start" name="seckillStart" v-model="seckillForm.startsAt" type="datetime-local" class="input-field !py-2.5 text-sm" />
+            <input id="seckill-start" name="seckillStart" v-model="seckillForm.startsAt" type="datetime-local" class="input-field !py-2.5 text-sm"
+            :aria-invalid="seckillErrors.startsAt ? 'true' : undefined" :aria-describedby="seckillErrors.startsAt ? 'seckill-start-error' : undefined"
+            @input="clearFieldError(seckillErrors, 'startsAt')" />
+          <p v-if="seckillErrors.startsAt" id="seckill-start-error" class="field-error" role="alert">{{ seckillErrors.startsAt }}</p>
           </div>
           <div>
             <label for="seckill-end" class="label-text">结束时间</label>
-            <input id="seckill-end" name="seckillEnd" v-model="seckillForm.endsAt" type="datetime-local" class="input-field !py-2.5 text-sm" />
+            <input id="seckill-end" name="seckillEnd" v-model="seckillForm.endsAt" type="datetime-local" class="input-field !py-2.5 text-sm"
+            :aria-invalid="seckillErrors.endsAt ? 'true' : undefined" :aria-describedby="seckillErrors.endsAt ? 'seckill-end-error' : undefined"
+            @input="clearFieldError(seckillErrors, 'endsAt')" />
+          <p v-if="seckillErrors.endsAt" id="seckill-end-error" class="field-error" role="alert">{{ seckillErrors.endsAt }}</p>
           </div>
         </div>
         <button type="submit" class="btn-primary w-full" :disabled="seckillSaving">{{ seckillSaving ? '创建中…' : '创建秒杀活动' }}</button>
@@ -364,7 +455,7 @@ onMounted(() => { void loadAll() })
 
     <!-- 优惠券 -->
     <div v-else-if="loadedOnce && tab === 'coupons'" class="mt-6 grid grid-cols-1 items-start gap-6 xl:grid-cols-[380px_minmax(0,1fr)]">
-      <form class="card-surface p-5 sm:p-6" :aria-busy="couponSaving" @submit.prevent="createCoupon">
+      <form class="card-surface p-5 sm:p-6" novalidate :aria-busy="couponSaving" @submit.prevent="createCoupon">
         <fieldset class="space-y-4 min-w-0" :disabled="couponSaving">
         <div>
           <h2 class="font-display text-lg font-semibold">发放优惠券</h2>
@@ -372,7 +463,10 @@ onMounted(() => { void loadAll() })
         </div>
         <div>
           <label for="coupon-name" class="label-text">券名称</label>
-          <input id="coupon-name" name="couponName" v-model="couponForm.name" maxlength="80" class="input-field !py-2.5 text-sm" placeholder="如：满 100 减 20" />
+          <input id="coupon-name" name="couponName" v-model="couponForm.name" maxlength="80" class="input-field !py-2.5 text-sm" placeholder="如：满 100 减 20"
+            :aria-invalid="couponErrors.name ? 'true' : undefined" :aria-describedby="couponErrors.name ? 'coupon-name-error' : undefined"
+            @input="clearFieldError(couponErrors, 'name')" />
+          <p v-if="couponErrors.name" id="coupon-name-error" class="field-error" role="alert">{{ couponErrors.name }}</p>
         </div>
         <div>
           <label for="coupon-type" class="label-text">券类型</label>
@@ -388,31 +482,49 @@ onMounted(() => { void loadAll() })
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label for="coupon-threshold" class="label-text">使用门槛（元）</label>
-            <input id="coupon-threshold" name="couponThreshold" v-model="couponForm.thresholdAmount" type="number" min="0" step="0.01" class="input-field !py-2.5 text-sm tabular-nums" />
+            <input id="coupon-threshold" name="couponThreshold" v-model="couponForm.thresholdAmount" type="number" min="0" step="0.01" class="input-field !py-2.5 text-sm tabular-nums"
+            :aria-invalid="couponErrors.thresholdAmount ? 'true' : undefined" :aria-describedby="couponErrors.thresholdAmount ? 'coupon-threshold-error' : undefined"
+            @input="clearFieldError(couponErrors, 'thresholdAmount')" />
+          <p v-if="couponErrors.thresholdAmount" id="coupon-threshold-error" class="field-error" role="alert">{{ couponErrors.thresholdAmount }}</p>
           </div>
           <div>
             <label for="coupon-value" class="label-text">{{ couponForm.type === 'PERCENT' ? '折扣（折，如 8.5）' : '减免金额（元）' }}</label>
-            <input id="coupon-value" name="couponValue" v-model="couponForm.value" type="number" min="0.01" step="0.01" class="input-field !py-2.5 text-sm tabular-nums" />
+            <input id="coupon-value" name="couponValue" v-model="couponForm.value" type="number" min="0.01" step="0.01" class="input-field !py-2.5 text-sm tabular-nums"
+            :aria-invalid="couponErrors.value ? 'true' : undefined" :aria-describedby="couponErrors.value ? 'coupon-value-error' : undefined"
+            @input="clearFieldError(couponErrors, 'value')" />
+          <p v-if="couponErrors.value" id="coupon-value-error" class="field-error" role="alert">{{ couponErrors.value }}</p>
           </div>
         </div>
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label for="coupon-total" class="label-text">发放总量（张）</label>
-            <input id="coupon-total" name="couponTotal" v-model="couponForm.totalCount" type="number" min="1" step="1" class="input-field !py-2.5 text-sm tabular-nums" />
+            <input id="coupon-total" name="couponTotal" v-model="couponForm.totalCount" type="number" min="1" step="1" class="input-field !py-2.5 text-sm tabular-nums"
+            :aria-invalid="couponErrors.totalCount ? 'true' : undefined" :aria-describedby="couponErrors.totalCount ? 'coupon-total-error' : undefined"
+            @input="clearFieldError(couponErrors, 'totalCount')" />
+          <p v-if="couponErrors.totalCount" id="coupon-total-error" class="field-error" role="alert">{{ couponErrors.totalCount }}</p>
           </div>
           <div>
             <label for="coupon-limit" class="label-text">每人限领（张）</label>
-            <input id="coupon-limit" name="couponLimit" v-model="couponForm.perUserLimit" type="number" min="1" step="1" class="input-field !py-2.5 text-sm tabular-nums" />
+            <input id="coupon-limit" name="couponLimit" v-model="couponForm.perUserLimit" type="number" min="1" step="1" class="input-field !py-2.5 text-sm tabular-nums"
+            :aria-invalid="couponErrors.perUserLimit ? 'true' : undefined" :aria-describedby="couponErrors.perUserLimit ? 'coupon-limit-error' : undefined"
+            @input="clearFieldError(couponErrors, 'perUserLimit')" />
+          <p v-if="couponErrors.perUserLimit" id="coupon-limit-error" class="field-error" role="alert">{{ couponErrors.perUserLimit }}</p>
           </div>
         </div>
         <div class="grid grid-cols-1 gap-3">
           <div>
             <label for="coupon-from" class="label-text">生效时间</label>
-            <input id="coupon-from" name="couponFrom" v-model="couponForm.validFrom" type="datetime-local" class="input-field !py-2.5 text-sm" />
+            <input id="coupon-from" name="couponFrom" v-model="couponForm.validFrom" type="datetime-local" class="input-field !py-2.5 text-sm"
+            :aria-invalid="couponErrors.validFrom ? 'true' : undefined" :aria-describedby="couponErrors.validFrom ? 'coupon-from-error' : undefined"
+            @input="clearFieldError(couponErrors, 'validFrom')" />
+          <p v-if="couponErrors.validFrom" id="coupon-from-error" class="field-error" role="alert">{{ couponErrors.validFrom }}</p>
           </div>
           <div>
             <label for="coupon-until" class="label-text">失效时间</label>
-            <input id="coupon-until" name="couponUntil" v-model="couponForm.validUntil" type="datetime-local" class="input-field !py-2.5 text-sm" />
+            <input id="coupon-until" name="couponUntil" v-model="couponForm.validUntil" type="datetime-local" class="input-field !py-2.5 text-sm"
+            :aria-invalid="couponErrors.validUntil ? 'true' : undefined" :aria-describedby="couponErrors.validUntil ? 'coupon-until-error' : undefined"
+            @input="clearFieldError(couponErrors, 'validUntil')" />
+          <p v-if="couponErrors.validUntil" id="coupon-until-error" class="field-error" role="alert">{{ couponErrors.validUntil }}</p>
           </div>
         </div>
         <button type="submit" class="btn-primary w-full" :disabled="couponSaving">{{ couponSaving ? '发放中…' : '创建并开始发放' }}</button>
