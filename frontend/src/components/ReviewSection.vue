@@ -24,6 +24,24 @@ const busy = ref(false)
 const error = ref('')
 const rating = ref(0)
 const content = ref('')
+// 校验贴字段不只 toast（与首页/后台/个人中心同口径）：两边一次收集、错误落 .field-error 胶囊、聚焦首错、输入只清本字段。
+const ratingError = ref('')
+const contentError = ref('')
+const formError = ref('')
+const ratingWrapRef = ref<HTMLElement | null>(null)
+const contentInputRef = ref<HTMLTextAreaElement | null>(null)
+
+function clearFormErrors() {
+  ratingError.value = ''
+  contentError.value = ''
+  formError.value = ''
+}
+
+function selectRating(value: number) {
+  rating.value = value
+  ratingError.value = ''
+  formError.value = ''
+}
 const page = ref(1)
 const ratingFilter = ref<number | null>(null)
 
@@ -61,6 +79,7 @@ function dateText(value: string): string {
 function syncForm() {
   rating.value = myReview.value?.rating ?? 0
   content.value = myReview.value?.content ?? ''
+  clearFormErrors()
 }
 
 /**
@@ -137,20 +156,24 @@ async function submit() {
     void router.push({ path: '/login', query: { redirect: route.fullPath } })
     return
   }
-  // 前端先做非空/范围校验并人话提示，后端校验仍是准绳。
-  if (!Number.isInteger(rating.value) || rating.value < 1 || rating.value > 5) {
-    toast.show('请先选择 1 到 5 星评分', 'error')
-    return
-  }
+  // 前端先做非空/范围校验，后端校验仍是准绳。两边一次收集贴各自字段，不只弹 toast。
   const text = content.value.trim()
-  if (!text) {
-    toast.show('请写下评价内容', 'error')
+  ratingError.value =
+    !Number.isInteger(rating.value) || rating.value < 1 || rating.value > 5 ? '请先选择 1 到 5 星评分' : ''
+  contentError.value = !text
+    ? content.value
+      ? '评价内容不能只有空格，请写下评价内容'
+      : '请写下评价内容'
+    : text.length > 1000
+      ? '评价内容不能超过 1000 个字'
+      : ''
+  if (ratingError.value || contentError.value) {
+    // 聚焦第一个错误字段：星级错落第一颗星按钮，只有内容错落 textarea；校验失败不发请求。
+    if (ratingError.value) ratingWrapRef.value?.querySelector<HTMLButtonElement>('button')?.focus()
+    else contentInputRef.value?.focus()
     return
   }
-  if (text.length > 1000) {
-    toast.show('评价内容不能超过 1000 个字', 'error')
-    return
-  }
+  formError.value = ''
   if (busy.value) return
   busy.value = true
   const editing = !!myReview.value
@@ -163,7 +186,8 @@ async function submit() {
     page.value = 1
     await load({ syncForm: true })
   } catch (e) {
-    toast.show(message(e, '评价保存失败，请稍后重试'), 'error')
+    // 服务端失败常驻表单级胶囊，不只 toast 一闪而过；编辑或重试时清除。
+    formError.value = message(e, '评价保存失败，请稍后重试')
   } finally {
     busy.value = false
   }
@@ -171,6 +195,7 @@ async function submit() {
 
 async function removeMine() {
   if (!auth.isAuthenticated || busy.value) return
+  formError.value = ''
   busy.value = true
   try {
     await api.deleteMyReview(props.bookId)
@@ -179,7 +204,7 @@ async function removeMine() {
     page.value = 1
     await load({ syncForm: true })
   } catch (e) {
-    toast.show(message(e, '删除评价失败，请稍后重试'), 'error')
+    formError.value = message(e, '删除评价失败，请稍后重试')
   } finally {
     busy.value = false
   }
@@ -231,26 +256,36 @@ async function removeMine() {
               <span class="text-xs text-muted">已评价，可修改或删除</span>
             </span>
           </div>
-          <div class="mt-4 flex flex-wrap items-center gap-3">
+          <div ref="ratingWrapRef" class="mt-4 flex flex-wrap items-center gap-3">
             <span class="text-xs text-muted">我的评分</span>
-            <StarRating :value="rating" interactive :disabled="busy" size="lg" @select="rating = $event" />
+            <!-- aria-invalid/describedby 经 fallthrough 落到 StarRating 根 group -->
+            <StarRating :value="rating" interactive :disabled="busy" size="lg"
+              :aria-invalid="Boolean(ratingError)"
+              :aria-describedby="ratingError ? 'review-rating-error' : undefined"
+              @select="selectRating" />
             <span class="text-xs text-muted" aria-live="polite">{{ rating ? `${rating} 星` : '还未选择' }}</span>
           </div>
+          <p v-if="ratingError" id="review-rating-error" class="field-error" role="alert">{{ ratingError }}</p>
           <label class="sr-only" for="review-content-input">{{ bookName ? `评价《${bookName}》的内容` : '评价内容' }}</label>
           <textarea
             id="review-content-input"
+            ref="contentInputRef"
             name="content"
             v-model="content"
+            @input="contentError = ''; formError = ''"
             class="input-field mt-4 min-h-[104px] resize-y leading-relaxed"
             maxlength="1000"
             :disabled="busy"
             placeholder="说说这本书哪里打动你，或者哪里可以更好（1~1000 字）"
             :aria-label="bookName ? `评价《${bookName}》的内容` : '评价内容'"
             aria-required="true"
-            aria-describedby="review-content-count"
+            :aria-invalid="Boolean(contentError)"
+            :aria-describedby="contentError ? 'review-content-error review-content-count' : 'review-content-count'"
           ></textarea>
+          <p v-if="contentError" id="review-content-error" class="field-error" role="alert">{{ contentError }}</p>
+          <p v-if="formError" id="review-form-error" class="field-error" role="alert">{{ formError }}</p>
           <div class="mt-4 flex flex-wrap items-center gap-3">
-            <button type="submit" class="btn-primary" :disabled="busy" :aria-busy="busy" :aria-label="bookName ? `${myReview ? '修改' : '发表'}《${bookName}》的评价` : undefined">
+            <button type="submit" class="btn-primary" :disabled="busy" :aria-busy="busy" :aria-describedby="formError ? 'review-form-error' : undefined" :aria-label="bookName ? `${myReview ? '修改' : '发表'}《${bookName}》的评价` : undefined">
               {{ busy ? '提交中…' : myReview ? '修改评价' : '发表评价' }}
             </button>
             <button v-if="myReview" type="button" class="rounded text-xs text-muted hover:text-accent-muted transition disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-muted/50"
