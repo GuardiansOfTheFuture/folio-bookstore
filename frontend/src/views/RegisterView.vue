@@ -60,9 +60,27 @@ const passwordDescribedBy = computed(() =>
     .filter(Boolean).join(' '),
 )
 
-/** 失焦即校验（仅非空字段，未填不提前报错）；粘贴带入的空格/连字符先清理再校验。 */
+/** 全角转半角（中文输入法粘贴常见：１３８、＠、．、－）；密码与用户名不走这里，原文不误伤。 */
+function toHalfWidth(s: string): string {
+  return s.replace(/[\uFF01-\uFF5E]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).replace(/\u3000/g, ' ')
+}
+/** 手机号规范化：转半角、去空格/连字符/括号，剥 +86/0086/86 国家码（仅当其后恰为 11 位合法手机号）。 */
+function normalizeCellphone(s: string): string {
+  const cleaned = toHalfWidth(s).replace(/[\s\-()]/g, '')
+  const m = cleaned.match(/^(?:\+86|0086|86)(1[3-9]\d{9})$/)
+  return m ? m[1] : cleaned
+}
+/** 提交前统一规范化（回车直提不失焦，trim/清理不能只靠 blur）。 */
+function normalizeContactFields() {
+  form.value.cellphone = normalizeCellphone(form.value.cellphone)
+  form.value.email = toHalfWidth(form.value.email).trim()
+  form.value.phone = toHalfWidth(form.value.phone).trim()
+}
+
+/** 失焦即校验（仅非空字段，未填不提前报错）；粘贴带入的空格/连字符/全角先清理再校验。 */
 function onBlurField(field: Field) {
-  if (field === 'cellphone') form.value.cellphone = form.value.cellphone.replace(/[\s-]/g, '')
+  if (field === 'cellphone') form.value.cellphone = normalizeCellphone(form.value.cellphone)
+  else if (field === 'email' || field === 'phone') form.value[field] = toHalfWidth(form.value[field]).trim()
   else if (field !== 'password') form.value[field] = form.value[field].trim()
   if (!form.value[field].trim()) return
   fieldErrors.value = { ...fieldErrors.value, [field]: validateField(field) }
@@ -71,7 +89,7 @@ const incomplete = computed(() => Object.values(form.value).some((v) => !v.trim(
 
 // 真实输入才清旧汇总与服务端错误：失焦 trim/清理等程序化改值不许误清，用户没修正错误不能自己消失。
 function onInput(field: Field) {
-  if (field === 'cellphone') form.value.cellphone = form.value.cellphone.replace(/[\s-]/g, '')
+  if (field === 'cellphone') form.value.cellphone = normalizeCellphone(form.value.cellphone)
   fieldErrors.value[field] = undefined
   errorSummary.value = ''
   serverError.value = ''
@@ -139,6 +157,7 @@ async function submit() {
   if (auth.loading) return // 防重复提交；按钮 loading 期间同步禁用且不移位
   serverError.value = ''
   errorSummary.value = ''
+  normalizeContactFields()
   if (!validate()) {
     errorSummary.value = `有 ${Object.keys(fieldErrors.value).length} 处需要修正，已定位到第一处`
     await focusFirstError()
@@ -272,7 +291,7 @@ async function submit() {
               aria-required="true"
               enterkeyhint="next"
               inputmode="tel"
-              maxlength="15"
+              maxlength="20"
               :aria-invalid="!!fieldErrors.cellphone"
               :aria-describedby="fieldErrors.cellphone ? 'cellphone-error' : undefined"
               @input="onInput('cellphone')"
