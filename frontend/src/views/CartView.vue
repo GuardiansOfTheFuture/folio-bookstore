@@ -21,6 +21,8 @@ const checkoutError = ref('')
 const pendingBookId = ref<string | null>(null)
 /** 购物车标题：条目被移除/减到 0 后被点按钮随行卸载，焦点落回标题不掉 body。 */
 const cartHeading = ref<HTMLElement | null>(null)
+/** 改量/移除失败的行内常驻错误（第十一轮：此前只弹 toast，数量没变看不出原因）；重试开始即清本行。 */
+const itemErrors = ref<Record<string, string>>({})
 
 async function focusHeadingIfItemGone(bookId: string) {
   if (cart.cart?.items.some(i => i.bookId === bookId)) return
@@ -31,8 +33,10 @@ async function focusHeadingIfItemGone(bookId: string) {
 async function updateQuantity(bookId: string, quantity: number) {
   if (pendingBookId.value || submitting.value) return
   pendingBookId.value = bookId
+  delete itemErrors.value[bookId]
   try {
-    await cart.update(bookId, quantity)
+    const error = await cart.update(bookId, quantity)
+    if (error) itemErrors.value[bookId] = `数量更新失败：${error}`
   } finally {
     pendingBookId.value = null
   }
@@ -42,8 +46,10 @@ async function updateQuantity(bookId: string, quantity: number) {
 async function removeItem(bookId: string) {
   if (pendingBookId.value || submitting.value) return
   pendingBookId.value = bookId
+  delete itemErrors.value[bookId]
   try {
-    await cart.remove(bookId)
+    const error = await cart.remove(bookId)
+    if (error) itemErrors.value[bookId] = `移除失败：${error}`
   } finally {
     pendingBookId.value = null
   }
@@ -374,7 +380,7 @@ async function checkout() {
               <StockBadge :stock="item.stock" />
             </div>
             <div class="flex items-center gap-3 mt-3">
-              <div class="flex items-center rounded-md border border-line/60 bg-canvas/60" role="group" :aria-label="`《${item.name}》数量`" :aria-describedby="item.stock !== null && item.quantity > item.stock ? `cart-stock-${item.bookId}` : undefined">
+              <div class="flex items-center rounded-md border border-line/60 bg-canvas/60" role="group" :aria-label="`《${item.name}》数量`" :aria-describedby="[item.stock !== null && item.quantity > item.stock ? `cart-stock-${item.bookId}` : '', itemErrors[item.bookId] ? `cart-item-error-${item.bookId}` : ''].filter(Boolean).join(' ') || undefined">
                 <button type="button" @click="updateQuantity(item.bookId, item.quantity - 1)" :disabled="pendingBookId !== null || submitting" :aria-busy="pendingBookId === item.bookId" class="w-9 h-9 text-base text-muted hover:text-accent-muted hover:bg-surface/70 rounded-l-md transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent-muted/50 disabled:opacity-40 disabled:cursor-not-allowed" :aria-label="item.quantity <= 1 ? `减少《${item.name}》数量，减到 0 将从购物车移除` : `减少《${item.name}》数量`">−</button>
                 <span class="w-8 text-center text-sm tabular-nums">
                   <span class="sr-only" aria-live="polite">《{{ item.name }}》当前数量 {{ item.quantity }} 本</span>
@@ -389,7 +395,7 @@ async function checkout() {
                   :aria-label="item.stock !== null && item.quantity >= item.stock ? `增加《${item.name}》数量，已达库存上限 ${item.stock} 本` : `增加《${item.name}》数量`"
                 >+</button>
               </div>
-              <button type="button" @click="removeItem(item.bookId)" :disabled="pendingBookId !== null || submitting" :aria-busy="pendingBookId === item.bookId" :aria-label="`从购物车移除《${item.name}》`" class="text-xs text-muted hover:text-accent-muted transition px-2 py-2 -my-2 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-muted/50 disabled:opacity-40 disabled:cursor-not-allowed">移除</button>
+              <button type="button" @click="removeItem(item.bookId)" :disabled="pendingBookId !== null || submitting" :aria-busy="pendingBookId === item.bookId" :aria-label="`从购物车移除《${item.name}》`" :aria-describedby="itemErrors[item.bookId] ? `cart-item-error-${item.bookId}` : undefined" class="text-xs text-muted hover:text-accent-muted transition px-2 py-2 -my-2 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-muted/50 disabled:opacity-40 disabled:cursor-not-allowed">移除</button>
               <p class="sm:hidden ml-auto text-right shrink-0">
                 <span class="block text-xs text-muted leading-none">小计</span>
                 <span class="font-display text-lg font-semibold text-ink tabular-nums">¥{{ formatPrice(item.subtotal) }}</span>
@@ -398,6 +404,7 @@ async function checkout() {
             <p v-if="item.stock !== null && item.quantity > item.stock" :id="`cart-stock-${item.bookId}`" role="status" class="text-xs text-accent-muted mt-2">
               《{{ item.name }}》当前库存只有 <span class="tabular-nums">{{ item.stock }}</span> 本，请调整数量后再下单。
             </p>
+            <p v-if="itemErrors[item.bookId]" :id="`cart-item-error-${item.bookId}`" class="field-error" role="alert">{{ itemErrors[item.bookId] }}</p>
           </div>
           <div class="hidden sm:block text-right shrink-0">
             <p class="text-xs text-muted">小计</p>

@@ -62,20 +62,24 @@ export const useCartStore = defineStore('cart', () => {
     }
   }
 
-  async function update(bookId: string, quantity: number) {
+  // 改量/移除返回失败原因（购物车第十一轮）：此前失败只弹 toast 一闪而过，
+  // 行内数量没变却看不出原因；现由购物车页贴行内常驻错误胶囊，不再双报 toast。
+  async function update(bookId: string, quantity: number): Promise<string> {
     try {
       cart.value = await api.updateCartItem(bookId, quantity)
+      return ''
     } catch (e) {
-      useToastStore().show(e instanceof Error ? e.message : '更新数量失败', 'error')
+      return e instanceof Error ? e.message : '更新数量失败'
     }
   }
 
-  async function remove(bookId: string) {
+  async function remove(bookId: string): Promise<string> {
     try {
       cart.value = await api.removeCartItem(bookId)
       useToastStore().show('已从购物车移除')
+      return ''
     } catch (e) {
-      useToastStore().show(e instanceof Error ? e.message : '移除失败', 'error')
+      return e instanceof Error ? e.message : '移除失败'
     }
   }
 
